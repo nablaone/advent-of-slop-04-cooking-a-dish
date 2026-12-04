@@ -11,15 +11,25 @@ const HEAT_X0 = 380;
 const HEAT_X1 = 1160;
 const TORCHES = Array.from({ length: 10 }, (_, i) => 410 + i * 82);
 const FLOOR_Y = 625;
-const CRATE = { x: 30, y: 520, w: 300, h: 150 };
 const STACK = { x: 28, y: 300, w: 140, h: 140 };
 const HATCH = { x: 870, y: 560, w: 290, h: 120 };
 const BIN = { x: 1190, y: 520, w: 85, h: 160 };
 const MUTE = { x: 1222, y: 688, w: 50, h: 26 };
+const DISPENSERS = [300, 440, 580];
+const DISP_Y = 238; // nozzle
+const DISP_COOLDOWN = 0.3;
+const CATCH = 44; // how far from a pan's centre a falling egg still lands in it
+const ZONE_X0 = 1050;
+const ZONE_X1 = 1172;
+const BUTTON = { x: 1232, y: 258, r: 34 };
+const PAN_GAP = 175;
+const BASE_SPEED = 50;
+const MAX_SPEED = 190;
+const LEVEL_SECONDS = 25;
 
-// ---------- Cooking rules (in seconds spent over fire) ----------
-const READY = 3.2;
-const BURN = 7.0;
+// ---------- Cooking rules (in hundreds of pixels travelled over the fire) ----------
+const READY = 4.2;
+const BURN = 9.2;
 const MAX_EGGS = 3;
 const MAX_STRIKES = 3;
 
@@ -48,6 +58,12 @@ interface Flyer {
   t: number;
   eggs: number;
   id: number;
+}
+interface FallingEgg {
+  x: number;
+  y: number;
+  vy: number;
+  rot: number;
 }
 interface Float {
   x: number;
@@ -108,7 +124,7 @@ let phaseTime = 0;
 let clock = 0; // real time, for animation
 let shift = 0; // seconds of play
 let level = 0;
-let speed = 55;
+let speed = BASE_SPEED;
 let patience = 100;
 let strikes = 0;
 let score = 0;
@@ -124,7 +140,10 @@ let flyers: Flyer[] = [];
 let floats: Float[] = [];
 let particles: Particle[] = [];
 let splats: Splat[] = [];
-let drag: { x: number; y: number } | null = null;
+let dropping: FallingEgg[] = [];
+let dispCool = DISPENSERS.map(() => 0);
+let buttonPress = 0;
+let clawDrop = 0;
 let pointer = { x: 0, y: 0 };
 let beltOffset = 0;
 let tickAcc = 0;
@@ -133,12 +152,12 @@ let shake = 0;
 let banner: { text: string; t: number } | null = null;
 let nextId = 1;
 let muted = false;
-let leverKick = 0;
+let feederKick = 0;
 
 function resetGame(): void {
   shift = 0;
   level = 0;
-  speed = 55;
+  speed = BASE_SPEED;
   patience = 100;
   strikes = 0;
   score = 0;
@@ -152,7 +171,7 @@ function resetGame(): void {
   floats = [];
   particles = [];
   splats = [];
-  drag = null;
+  dropping = [];
   banner = { text: 'CLOCK IN!', t: 0 };
   phase = 'play';
   phaseTime = 0;
@@ -176,8 +195,16 @@ function panDoneness(p: { eggs: number[] }): Doneness {
   return raw ? 'raw' : 'ready';
 }
 const inHeat = (x: number): boolean => x >= HEAT_X0 && x <= HEAT_X1;
+const inZone = (x: number): boolean => x >= ZONE_X0 && x <= ZONE_X1;
 const inRect = (px: number, py: number, r: { x: number; y: number; w: number; h: number }): boolean =>
   px >= r.x && px <= r.x + r.w && py >= r.y && py <= r.y + r.h;
+const dispenserRect = (x: number): { x: number; y: number; w: number; h: number } => ({
+  x: x - 48,
+  y: 90,
+  w: 96,
+  h: DISP_Y - 80,
+});
+const onButton = (x: number, y: number): boolean => Math.hypot(x - BUTTON.x, y - BUTTON.y) < BUTTON.r + 14;
 
 function float(x: number, y: number, text: string, color = '#f3e6c8', size = 26): void {
   floats.push({ x, y, text, color, t: 0, size });
@@ -197,7 +224,6 @@ function fire(reason: string): void {
   phase = 'over';
   phaseTime = 0;
   firedReason = reason;
-  drag = null;
   setSizzle(0);
   if (score > best) {
     best = score;
@@ -207,69 +233,35 @@ function fire(reason: string): void {
   sfx.whistle();
 }
 
-function addPan(): void {
+// The feeder puts a new pan on the belt by itself, whenever there is room.
+function feedPans(): void {
+  const last = pans.reduce((m, p) => Math.min(m, p.x), Infinity);
+  if (last >= SPAWN_X + PAN_GAP) {
+    pans.push({ id: nextId++, x: SPAWN_X, eggs: [], bump: 1 });
+    feederKick = 1;
+    sfx.clank();
+  }
+}
+
+function release(i: number): void {
   if (phase !== 'play') return;
-  const blocked = pans.some((p) => p.x < SPAWN_X + 105);
-  if (blocked) {
-    float(SPAWN_X, BELT_Y - 70, 'NO ROOM', '#c9b99a', 20);
-    sfx.tick();
-    return;
-  }
-  pans.push({ id: nextId++, x: SPAWN_X, eggs: [], bump: 1 });
-  sfx.clank();
+  const x = DISPENSERS[i];
+  if (x === undefined || (dispCool[i] ?? 0) > 0) return;
+  dispCool[i] = DISP_COOLDOWN;
+  dropping.push({ x, y: DISP_Y + 6, vy: 120, rot: 0 });
+  sfx.tick();
 }
 
-function panAt(x: number, y: number): Pan | null {
-  let bestPan: Pan | null = null;
-  let bestD = Infinity;
-  for (const p of pans) {
-    const dx = x - p.x;
-    const dy = y - (BELT_Y - 14);
-    if (Math.abs(dx) < 62 && Math.abs(dy) < 48) {
-      const d = dx * dx + dy * dy;
-      if (d < bestD) {
-        bestD = d;
-        bestPan = p;
-      }
-    }
-  }
-  return bestPan;
-}
-
-function serve(p: Pan): void {
-  const d = panDoneness(p);
-  if (d === 'empty') {
-    float(p.x, BELT_Y - 60, 'EMPTY PAN', '#c9b99a', 20);
-    return;
-  }
-  pans = pans.filter((q) => q !== p);
-  if (d === 'ready') {
-    combo++;
-    const n = p.eggs.length;
-    const pts = Math.round(10 * n * (n === MAX_EGGS ? 1.5 : 1) * (1 + (combo - 1) * 0.1));
-    score += pts;
-    dishes++;
-    eggsServed += n;
-    patience = Math.min(100, patience + 8 * n);
-    flyers.push({ x0: p.x, y0: BELT_Y - 14, t: 0, eggs: n, id: p.id });
-    float(p.x, BELT_Y - 60, `+${pts}${combo > 1 ? `  x${combo}` : ''}`, '#ffd35a', 30);
-    sfx.serve(combo);
-  } else {
-    falling.push({ x: p.x, y: BELT_Y, vx: 260, vy: -380, rot: 0, vr: 7, eggs: p.eggs, id: p.id });
-    strike(p.x, BELT_Y, d === 'raw' ? 'RAW! SENT BACK' : 'BURNT! SENT BACK');
-  }
-}
-
-function dropEgg(x: number, y: number): void {
-  const p = panAt(x, y);
-  if (p !== null && p.eggs.length < MAX_EGGS) {
+function catchEgg(e: FallingEgg): void {
+  const p = pans.find((q) => Math.abs(q.x - e.x) < CATCH);
+  if (p !== undefined && p.eggs.length < MAX_EGGS) {
     p.eggs.push(0);
     p.bump = 1;
     sfx.crack();
     for (let i = 0; i < 5; i++) {
       particles.push({
-        x: p.x,
-        y: BELT_Y - 30,
+        x: e.x,
+        y: BELT_Y - 26,
         vx: (Math.random() - 0.5) * 160,
         vy: -120 - Math.random() * 120,
         life: 0,
@@ -279,12 +271,47 @@ function dropEgg(x: number, y: number): void {
     }
     return;
   }
-  if (p !== null) float(p.x, BELT_Y - 60, 'FULL!', '#c9b99a', 22);
-  // Missed: the egg falls to the floor.
-  const sx = Math.max(20, Math.min(W - 20, x));
-  splats.push({ x: sx, y: FLOOR_Y + 12 + Math.random() * 60, t: 0, r: 14 + Math.random() * 6 });
-  patience = Math.max(0, patience - 3);
+  float(e.x, BELT_Y - 60, p !== undefined ? 'FULL!' : 'SPLAT', '#c9b99a', 22);
+  splats.push({ x: e.x, y: FLOOR_Y + 12 + Math.random() * 60, t: 0, r: 14 + Math.random() * 6 });
+  patience = Math.max(0, patience - 2);
   sfx.splat();
+}
+
+// The pick-up button: takes the pan that is in the pick-up zone at the end of the belt.
+function pickUp(): void {
+  if (phase !== 'play') return;
+  buttonPress = 1;
+  clawDrop = 1;
+  const p = pans.find((q) => inZone(q.x));
+  if (p === undefined) {
+    float((ZONE_X0 + ZONE_X1) / 2, BELT_Y - 70, 'NOTHING THERE', '#c9b99a', 20);
+    patience = Math.max(0, patience - 2);
+    sfx.tick();
+    return;
+  }
+  pans = pans.filter((q) => q !== p);
+  const d = panDoneness(p);
+  if (d === 'empty') {
+    falling.push({ x: p.x, y: BELT_Y, vx: 200, vy: -300, rot: 0, vr: 6, eggs: [], id: p.id });
+    float(p.x, BELT_Y - 60, 'EMPTY PAN', '#c9b99a', 20);
+    sfx.clank();
+    return;
+  }
+  if (d === 'ready') {
+    combo++;
+    const n = p.eggs.length;
+    const pts = Math.round(10 * n * (n === MAX_EGGS ? 1.5 : 1) * (1 + (combo - 1) * 0.1));
+    score += pts;
+    dishes++;
+    eggsServed += n;
+    patience = Math.min(100, patience + 7 * n);
+    flyers.push({ x0: p.x, y0: BELT_Y - 14, t: 0, eggs: n, id: p.id });
+    float(p.x, BELT_Y - 70, `+${pts}${combo > 1 ? `  x${combo}` : ''}`, '#ffd35a', 30);
+    sfx.serve(combo);
+  } else {
+    falling.push({ x: p.x, y: BELT_Y, vx: 200, vy: -380, rot: 0, vr: 7, eggs: p.eggs, id: p.id });
+    strike(p.x, BELT_Y, d === 'raw' ? 'RAW! SENT BACK' : 'BURNT! SENT BACK');
+  }
 }
 
 // ---------- Input ----------
@@ -308,50 +335,32 @@ canvas.addEventListener('pointerdown', (e) => {
     if (phaseTime > 1.2) resetGame();
     return;
   }
-  canvas.setPointerCapture(e.pointerId);
-  if (inRect(p.x, p.y, CRATE)) {
-    drag = { x: p.x, y: p.y };
+  if (onButton(p.x, p.y)) {
+    pickUp();
     return;
   }
-  const pan = panAt(p.x, p.y);
-  if (pan !== null) {
-    serve(pan);
-    return;
-  }
-  if (inRect(p.x, p.y, STACK)) {
-    leverKick = 1;
-    addPan();
-  }
+  DISPENSERS.forEach((x, i) => {
+    if (inRect(p.x, p.y, dispenserRect(x))) release(i);
+  });
 });
 canvas.addEventListener('pointermove', (e) => {
   pointer = toWorld(e);
-  if (drag !== null) drag = { ...pointer };
-});
-canvas.addEventListener('pointerup', (e) => {
-  pointer = toWorld(e);
-  if (drag !== null) {
-    if (!inRect(pointer.x, pointer.y, CRATE)) dropEgg(pointer.x, pointer.y);
-    drag = null;
-  }
-});
-canvas.addEventListener('pointercancel', () => {
-  drag = null;
 });
 window.addEventListener('keydown', (e) => {
+  if (e.repeat) return;
+  initAudio();
   if (e.code === 'KeyM') {
-    initAudio();
     muted = toggleMute();
     return;
   }
+  const disp = ['Digit1', 'Digit2', 'Digit3'].indexOf(e.code);
+  const disp2 = ['KeyA', 'KeyS', 'KeyD'].indexOf(e.code);
   if (e.code === 'Space' || e.code === 'Enter') {
     e.preventDefault();
-    initAudio();
     if (phase === 'title' || (phase === 'over' && phaseTime > 1.2)) resetGame();
-    else if (phase === 'play' && e.code === 'Space') {
-      leverKick = 1;
-      addPan();
-    }
-  }
+    else pickUp();
+  } else if (disp >= 0) release(disp);
+  else if (disp2 >= 0) release(disp2);
 });
 
 // ---------- Update ----------
@@ -359,7 +368,10 @@ function update(dt: number): void {
   clock += dt;
   phaseTime += dt;
   shake = Math.max(0, shake - dt);
-  leverKick = Math.max(0, leverKick - dt * 4);
+  feederKick = Math.max(0, feederKick - dt * 4);
+  buttonPress = Math.max(0, buttonPress - dt * 5);
+  clawDrop = Math.max(0, clawDrop - dt * 3);
+  for (let i = 0; i < dispCool.length; i++) dispCool[i] = Math.max(0, (dispCool[i] ?? 0) - dt);
   if (banner !== null) {
     banner.t += dt;
     if (banner.t > 1.8) banner = null;
@@ -368,27 +380,28 @@ function update(dt: number): void {
   let sizzling = 0;
   if (phase === 'play') {
     shift += dt;
-    const lv = Math.floor(shift / 20);
+    const lv = Math.floor(shift / LEVEL_SECONDS);
     if (lv > level) {
       level = lv;
       banner = { text: level % 3 === 0 ? 'FASTER! FASTER!' : 'SPEED UP!', t: 0 };
       sfx.lever();
       setTimeout(() => sfx.whistle(), 150);
     }
-    const target = Math.min(240, 55 * Math.pow(1.17, level));
+    const target = Math.min(MAX_SPEED, BASE_SPEED * Math.pow(1.12, level));
     speed += (target - speed) * Math.min(1, dt * 2);
-    const fireMul = 1 + level * 0.06;
-    patience -= (2 + level * 0.45) * dt;
+    patience -= (1 + level * 0.3) * dt;
     if (patience <= 0) {
       patience = 0;
       fire('The foreman ran out of patience. Too slow!');
     }
 
+    feedPans();
     for (const p of pans) {
       p.x += speed * dt;
       p.bump = Math.max(0, p.bump - dt * 3);
       if (inHeat(p.x)) {
-        for (let i = 0; i < p.eggs.length; i++) p.eggs[i] = (p.eggs[i] ?? 0) + dt * fireMul;
+        // Cooking follows the distance over the fire, so a faster belt does not change the recipe.
+        for (let i = 0; i < p.eggs.length; i++) p.eggs[i] = (p.eggs[i] ?? 0) + (speed * dt) / 100;
         sizzling += p.eggs.length;
       }
       const d = panDoneness(p);
@@ -398,20 +411,27 @@ function update(dt: number): void {
         particles.push({ x: p.x + (Math.random() - 0.5) * 40, y: BELT_Y - 24, vx: 10, vy: -50, life: 0, max: 1.8, kind: 'smoke' });
       }
     }
-    // Pans reaching the end tip into the bin.
+    // Pans not picked up tip off the end into the scrap bin.
     const kept: Pan[] = [];
     for (const p of pans) {
       if (p.x > BELT_X1 + 20) {
         falling.push({ x: p.x, y: BELT_Y, vx: speed * 0.8, vy: -60, rot: 0, vr: 5, eggs: p.eggs, id: p.id });
-        sfx.crash();
-        if (p.eggs.length > 0) strike(BELT_X1 - 60, BELT_Y, 'WASTE!');
-        else {
-          patience = Math.max(0, patience - 5);
-          float(BELT_X1 - 60, BELT_Y - 60, 'CLANG!', '#c9b99a', 24);
+        if (p.eggs.length > 0) {
+          sfx.crash();
+          strike(BELT_X1 - 60, BELT_Y, 'WASTE!');
         }
       } else kept.push(p);
     }
     pans = kept;
+
+    for (const e of dropping) {
+      e.vy += 2000 * dt;
+      e.y += e.vy * dt;
+      e.rot += dt * 8;
+    }
+    const landed = dropping.filter((e) => e.y >= BELT_Y - 18);
+    dropping = dropping.filter((e) => e.y < BELT_Y - 18);
+    for (const e of landed) catchEgg(e);
   }
   setSizzle(phase === 'play' ? sizzling : 0);
 
@@ -449,7 +469,6 @@ function update(dt: number): void {
     if (p.kind === 'spark') p.vy -= 60 * dt;
   }
   particles = particles.filter((p) => p.life < p.max);
-  // Sparks from the torches.
   if (Math.random() < dt * 10) {
     const tx = TORCHES[Math.floor(Math.random() * TORCHES.length)] ?? 500;
     particles.push({ x: tx + (Math.random() - 0.5) * 16, y: 455, vx: (Math.random() - 0.5) * 30, vy: -60 - Math.random() * 60, life: 0, max: 0.9, kind: 'spark' });
@@ -541,11 +560,10 @@ function drawBackground(): void {
   drawGear(170, 210, 120, 16, gearAngle, '#3f352b');
   drawGear(345, 150, 75, 11, -gearAngle * 1.6 + 0.1, '#463b30');
   drawGear(1020, 210, 140, 18, -gearAngle * 0.85, '#3f352b');
-  drawGear(830, 170, 62, 9, gearAngle * 1.95, '#4a3f33');
-  drawGear(1210, 330, 70, 10, gearAngle * 1.7, '#463b30');
+  drawGear(700, 120, 52, 9, gearAngle * 1.95, '#4a3f33');
 
   // Factory clock: shift time.
-  const cx = 640;
+  const cx = 860;
   const cy = 182;
   g.fillStyle = '#d9c9a7';
   g.beginPath();
@@ -583,11 +601,11 @@ function drawBackground(): void {
 
   // Sign.
   g.fillStyle = '#d9c9a7';
-  roundRect(470, 258, 340, 34, 4);
+  roundRect(690, 258, 340, 34, 4);
   g.fill();
   g.fillStyle = INK;
   g.font = 'bold 17px Georgia, serif';
-  g.fillText('SCRAMBLED EGGS — LINE No. 4', 640, 281);
+  g.fillText('SCRAMBLED EGGS — LINE No. 4', 860, 281);
 
   // Floor.
   g.fillStyle = '#120e0b';
@@ -819,25 +837,16 @@ function drawStack(): void {
     g.lineWidth = 2;
     g.stroke();
   }
-  // Lever.
-  const a = -0.6 + leverKick * 1.1;
-  g.save();
-  g.translate(STACK.x + STACK.w - 6, STACK.y + 106);
-  g.rotate(a);
-  g.fillStyle = '#6d5c4a';
-  g.fillRect(-3, -50, 6, 50);
-  g.fillStyle = '#8b1e14';
-  g.beginPath();
-  g.arc(0, -52, 8, 0, Math.PI * 2);
-  g.fill();
-  g.restore();
-  const hover = phase === 'play' && inRect(pointer.x, pointer.y, STACK);
-  g.fillStyle = hover ? '#ffd35a' : PAPER;
+  // Pusher arm that shoves each new pan onto the belt.
+  const push = Math.sin(feederKick * Math.PI) * 30;
+  g.fillStyle = '#5b4d3f';
+  g.fillRect(STACK.x - 10 + push, STACK.y + 84, 60, 10);
+  g.fillStyle = PAPER;
   g.font = 'bold 15px Georgia, serif';
   g.textAlign = 'center';
   g.fillText('PANS', cx - 10, STACK.y + 2);
   g.font = '12px Georgia, serif';
-  g.fillText('click / SPACE', cx - 10, STACK.y + 18);
+  g.fillText('auto feed', cx - 10, STACK.y + 18);
 }
 
 function drawEgg(x: number, y: number, s = 1): void {
@@ -851,28 +860,195 @@ function drawEgg(x: number, y: number, s = 1): void {
   g.fill();
 }
 
-function drawCrate(): void {
-  const { x, y, w, h } = CRATE;
-  g.fillStyle = '#6b4a2e';
-  g.fillRect(x, y + 30, w, h - 30);
-  g.strokeStyle = '#3e2a19';
-  g.lineWidth = 3;
-  for (let i = 0; i < 3; i++) {
+function drawDispensers(): void {
+  DISPENSERS.forEach((x, i) => {
+    const cool = (dispCool[i] ?? 0) / DISP_COOLDOWN;
+    const hover = phase === 'play' && inRect(pointer.x, pointer.y, dispenserRect(x));
+    // Pipe from the ceiling.
+    g.fillStyle = '#3a3129';
+    g.fillRect(x - 9, 0, 18, 100);
+    g.fillStyle = '#5b4d3f';
+    g.fillRect(x - 13, 92, 26, 8);
+    // Glass hopper full of eggs.
+    g.save();
     g.beginPath();
-    g.moveTo(x, y + 30 + i * 40 + 20);
-    g.lineTo(x + w, y + 30 + i * 40 + 20);
+    g.moveTo(x - 42, 100);
+    g.lineTo(x + 42, 100);
+    g.lineTo(x + 42, 170);
+    g.lineTo(x + 14, 205);
+    g.lineTo(x - 14, 205);
+    g.lineTo(x - 42, 170);
+    g.closePath();
+    g.fillStyle = 'rgba(30,25,20,0.85)';
+    g.fill();
+    g.clip();
+    for (let r = 0; r < 4; r++) {
+      for (let c = 0; c < 4; c++) {
+        const ex = x - 30 + c * 20 + (r % 2) * 10;
+        const ey = 192 - r * 22 + Math.sin(clock * 3 + c + i) * cool * 3;
+        drawEgg(ex, ey, 0.75);
+      }
+    }
+    g.restore();
+    g.strokeStyle = hover ? '#ffd35a' : '#8a7458';
+    g.lineWidth = 3;
+    g.beginPath();
+    g.moveTo(x - 42, 100);
+    g.lineTo(x - 42, 170);
+    g.lineTo(x - 14, 205);
+    g.lineTo(x + 14, 205);
+    g.lineTo(x + 42, 170);
+    g.lineTo(x + 42, 100);
+    g.stroke();
+    // Nozzle and flap.
+    g.fillStyle = '#5b4d3f';
+    g.fillRect(x - 14, 205, 28, DISP_Y - 205);
+    g.save();
+    g.translate(x - 14, DISP_Y);
+    g.rotate(cool * 1.2);
+    g.fillStyle = '#8b1e14';
+    g.fillRect(0, -3, 28, 6);
+    g.restore();
+    // Number plate.
+    g.fillStyle = hover ? '#ffd35a' : PAPER;
+    g.beginPath();
+    g.arc(x, 125, 15, 0, Math.PI * 2);
+    g.fill();
+    g.fillStyle = INK;
+    g.font = 'bold 18px Georgia, serif';
+    g.textAlign = 'center';
+    g.fillText(String(i + 1), x, 131);
+    // Drop guide down to the belt.
+    g.strokeStyle = hover ? 'rgba(255,211,90,0.5)' : 'rgba(239,226,198,0.12)';
+    g.lineWidth = 2;
+    g.setLineDash([4, 8]);
+    g.beginPath();
+    g.moveTo(x, DISP_Y + 8);
+    g.lineTo(x, BELT_Y - 30);
+    g.stroke();
+    g.setLineDash([]);
+  });
+}
+
+function drawZone(): void {
+  // Hazard stripes on the belt where pans can be picked up.
+  g.save();
+  g.beginPath();
+  g.rect(ZONE_X0, BELT_Y - 2, ZONE_X1 - ZONE_X0, 32);
+  g.clip();
+  g.fillStyle = '#e0b030';
+  g.fillRect(ZONE_X0, BELT_Y - 2, ZONE_X1 - ZONE_X0, 32);
+  g.fillStyle = INK;
+  for (let x = ZONE_X0 - 40; x < ZONE_X1; x += 20) {
+    g.beginPath();
+    g.moveTo(x, BELT_Y + 30);
+    g.lineTo(x + 10, BELT_Y + 30);
+    g.lineTo(x + 40, BELT_Y - 2);
+    g.lineTo(x + 30, BELT_Y - 2);
+    g.closePath();
+    g.fill();
+  }
+  g.restore();
+}
+
+function drawClaw(): void {
+  const cx = (ZONE_X0 + ZONE_X1) / 2;
+  const drop = Math.sin(clawDrop * Math.PI) * 70;
+  g.fillStyle = '#3a3129';
+  g.fillRect(cx - 6, 0, 12, 240 + drop);
+  g.fillStyle = '#5b4d3f';
+  g.fillRect(cx - 34, 240 + drop, 68, 10);
+  g.strokeStyle = '#5b4d3f';
+  g.lineWidth = 6;
+  g.lineCap = 'round';
+  const open = 10 + clawDrop * 10;
+  for (const s of [-1, 1]) {
+    g.beginPath();
+    g.moveTo(cx + s * 30, 250 + drop);
+    g.lineTo(cx + s * (30 + open), 275 + drop);
+    g.lineTo(cx + s * 22, 296 + drop);
     g.stroke();
   }
-  for (let i = 0; i < 9; i++) drawEgg(x + 28 + i * 31, y + 32 + (i % 2) * 4);
-  for (let i = 0; i < 8; i++) drawEgg(x + 44 + i * 31, y + 50 + (i % 2) * 3);
-  g.fillStyle = '#6b4a2e';
-  g.fillRect(x, y + 56, w, h - 56);
-  g.fillStyle = PAPER;
-  g.font = 'bold 22px Georgia, serif';
+  g.lineCap = 'butt';
+  // Sign on the claw's pipe.
+  const has = pans.some((p) => inZone(p.x) && p.eggs.length > 0);
+  g.fillStyle = '#2a221b';
+  roundRect(cx - 52, 150, 104, 26, 4);
+  g.fill();
+  g.fillStyle = has && Math.sin(clock * 12) > 0 ? '#ffd35a' : PAPER;
+  g.font = 'bold 13px Georgia, serif';
   g.textAlign = 'center';
-  g.fillText('EGGS', x + w / 2, y + 102);
-  g.font = '13px Georgia, serif';
-  g.fillText('drag into a pan — 3 per pan', x + w / 2, y + 124);
+  g.fillText('PICK-UP ZONE', cx, 168);
+}
+
+function drawButton(): void {
+  const { x, y, r } = BUTTON;
+  const hover = phase === 'play' && onButton(pointer.x, pointer.y);
+  const ready = pans.some((p) => inZone(p.x) && panDoneness(p) === 'ready');
+  // Housing.
+  g.fillStyle = '#2a221b';
+  roundRect(x - r - 12, y - r - 12, (r + 12) * 2, (r + 12) * 2 + 40, 8);
+  g.fill();
+  g.fillStyle = '#4a3e33';
+  g.beginPath();
+  g.arc(x, y + 6, r + 4, 0, Math.PI * 2);
+  g.fill();
+  // Mushroom button.
+  const press = buttonPress * 6;
+  if (ready) {
+    const pulse = 0.5 + 0.5 * Math.sin(clock * 10);
+    g.fillStyle = `rgba(255,211,90,${0.25 + pulse * 0.35})`;
+    g.beginPath();
+    g.arc(x, y + press, r + 10, 0, Math.PI * 2);
+    g.fill();
+  }
+  g.fillStyle = '#5e140c';
+  g.beginPath();
+  g.arc(x, y + 6, r, 0, Math.PI * 2);
+  g.fill();
+  g.fillStyle = hover ? '#d33a24' : '#b22a18';
+  g.beginPath();
+  g.arc(x, y + press, r, 0, Math.PI * 2);
+  g.fill();
+  g.fillStyle = 'rgba(255,255,255,0.25)';
+  g.beginPath();
+  g.ellipse(x - 10, y - 12 + press, 12, 7, -0.5, 0, Math.PI * 2);
+  g.fill();
+  g.fillStyle = PAPER;
+  g.font = 'bold 13px Georgia, serif';
+  g.textAlign = 'center';
+  g.fillText('PICK UP', x, y + r + 26);
+  g.font = '11px Georgia, serif';
+  g.fillStyle = SEPIA;
+  g.fillText('Space / Enter', x, y + r + 40);
+}
+
+function drawPlaque(): void {
+  const x = 30;
+  const y = 540;
+  const w = 300;
+  const h = 130;
+  g.fillStyle = '#b8a27c';
+  roundRect(x, y, w, h, 6);
+  g.fill();
+  g.strokeStyle = INK;
+  g.lineWidth = 3;
+  roundRect(x + 6, y + 6, w - 12, h - 12, 4);
+  g.stroke();
+  g.fillStyle = INK;
+  for (const [cx, cy] of [[x + 14, y + 14], [x + w - 14, y + 14], [x + 14, y + h - 14], [x + w - 14, y + h - 14]] as const) {
+    g.beginPath();
+    g.arc(cx, cy, 3, 0, Math.PI * 2);
+    g.fill();
+  }
+  g.textAlign = 'center';
+  g.font = 'bold 15px Georgia, serif';
+  g.fillText('WORKER INSTRUCTIONS', x + w / 2, y + 34);
+  g.font = '14px Georgia, serif';
+  g.fillText('Click a dispenser (1 2 3): drop an egg', x + w / 2, y + 60);
+  g.fillText('Up to 3 eggs in every pan', x + w / 2, y + 80);
+  g.fillText('Red button (Space): pick up the pan', x + w / 2, y + 100);
+  g.fillText('in the striped zone when it is golden', x + w / 2, y + 118);
 }
 
 function drawHatch(): void {
@@ -1130,10 +1306,12 @@ function draw(): void {
   drawBackground();
   drawTorches();
   drawBelt();
+  drawZone();
   drawStack();
-  drawCrate();
+  drawPlaque();
   drawHatch();
   drawGauge();
+  drawButton();
 
   for (const s of splats) {
     const a = Math.max(0, 1 - s.t / 8);
@@ -1149,6 +1327,15 @@ function draw(): void {
 
   for (const p of pans) drawPan(p.x, BELT_Y, p.eggs, p.id, 0, p.bump);
   for (const p of pans) drawCookBar(p);
+  for (const e of dropping) {
+    g.save();
+    g.translate(e.x, e.y);
+    g.rotate(Math.sin(e.rot) * 0.4);
+    drawEgg(0, 0, 0.9);
+    g.restore();
+  }
+  drawClaw();
+  drawDispensers();
   for (const f of falling) drawPan(f.x, f.y, f.eggs, f.id, f.rot);
   for (const f of flyers) {
     const tx = HATCH.x + HATCH.w / 2;
@@ -1175,26 +1362,6 @@ function draw(): void {
     g.globalAlpha = 1;
   }
 
-  if (drag !== null) {
-    drawEgg(drag.x, drag.y, 1.2);
-    // A gloved hand holding it.
-    g.fillStyle = '#d9c9a7';
-    g.beginPath();
-    g.ellipse(drag.x + 10, drag.y + 16, 16, 11, -0.4, 0, Math.PI * 2);
-    g.fill();
-    g.fillRect(drag.x + 10, drag.y + 18, 26, 14);
-    const target = panAt(drag.x, drag.y);
-    if (target !== null && target.eggs.length < MAX_EGGS) {
-      g.strokeStyle = 'rgba(255,211,90,0.8)';
-      g.lineWidth = 2;
-      g.setLineDash([6, 5]);
-      g.beginPath();
-      g.ellipse(target.x, BELT_Y - 14, 58, 26, 0, 0, Math.PI * 2);
-      g.stroke();
-      g.setLineDash([]);
-    }
-  }
-
   drawHud();
 
   if (banner !== null && phase === 'play') {
@@ -1215,9 +1382,8 @@ function draw(): void {
 
   // Canvas cursor.
   if (phase === 'play') {
-    const hot =
-      inRect(pointer.x, pointer.y, CRATE) || inRect(pointer.x, pointer.y, STACK) || panAt(pointer.x, pointer.y) !== null;
-    canvas.style.cursor = drag !== null ? 'grabbing' : hot ? 'pointer' : 'default';
+    const hot = onButton(pointer.x, pointer.y) || DISPENSERS.some((x) => inRect(pointer.x, pointer.y, dispenserRect(x)));
+    canvas.style.cursor = hot ? 'pointer' : 'default';
   } else canvas.style.cursor = 'pointer';
 
   if (phase === 'title') {
@@ -1227,11 +1393,11 @@ function draw(): void {
         { text: 'MODERN TIME EGGS', font: 'bold 64px Georgia, serif', gap: 70 },
         { text: '— a tragedy in one shift —', font: 'italic 22px Georgia, serif', color: SEPIA, gap: 40 },
         { text: 'The factory makes scrambled eggs. The factory never stops.', font: '22px Georgia, serif', gap: 60 },
-        { text: '1.  Click the PAN STACK (or press SPACE) to put a pan on the belt.', font: '19px Georgia, serif', gap: 44 },
-        { text: '2.  Drag EGGS from the crate into the pans. Up to three per pan.', font: '19px Georgia, serif', gap: 32 },
-        { text: '3.  The fire cooks them. Click a pan when it is golden to serve it.', font: '19px Georgia, serif', gap: 32 },
+        { text: '1.  Empty pans roll in by themselves. The belt carries them over the fire.', font: '19px Georgia, serif', gap: 44 },
+        { text: '2.  Click a dispenser (or press 1, 2, 3) to drop an egg. Aim for the pans: 3 eggs each.', font: '19px Georgia, serif', gap: 32 },
+        { text: '3.  When a golden pan reaches the striped zone, hit the red PICK UP button (Space).', font: '19px Georgia, serif', gap: 32 },
         { text: 'Raw, burnt or wasted eggs earn a warning. Three warnings, or an', font: 'italic 18px Georgia, serif', color: SEPIA, gap: 44 },
-        { text: 'impatient foreman, and you are fired. Every 20 seconds: faster.', font: 'italic 18px Georgia, serif', color: SEPIA, gap: 26 },
+        { text: 'impatient foreman, and you are fired. Every 25 seconds: faster.', font: 'italic 18px Georgia, serif', color: SEPIA, gap: 26 },
         { text: Math.sin(clock * 4) > -0.3 ? 'CLICK TO CLOCK IN' : '', font: 'bold 26px Georgia, serif', color: '#ffd35a', gap: 58 },
       ],
       1,
@@ -1270,15 +1436,8 @@ requestAnimationFrame(frame);
 Object.assign(window, {
   __mte: {
     start: resetGame,
-    addPan,
     state: () => ({ phase, score, strikes, patience, speed, pans: pans.map((p) => ({ x: p.x, eggs: [...p.eggs] })) }),
-    egg: (i: number) => {
-      const p = pans[i];
-      if (p !== undefined) dropEgg(p.x, BELT_Y - 14);
-    },
-    serve: (i: number) => {
-      const p = pans[i];
-      if (p !== undefined) serve(p);
-    },
+    release,
+    pickUp,
   },
 });

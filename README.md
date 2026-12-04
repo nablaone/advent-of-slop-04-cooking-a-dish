@@ -5,11 +5,12 @@
 Day 4 of [Advent of AI Slop](https://advent-of-slop.quesma.com), "Cooking a dish". A silent-film factory game: one
 worker against a scrambled-egg conveyor belt that never stops and keeps getting faster.
 
-- Click the pan stack (or press Space) to put a frying pan on the belt.
-- Drag eggs from the crate into the pans, up to three per pan.
-- The belt carries the pans over a row of torches. Click a pan when its eggs are golden to serve it.
-- Raw or burnt dishes, and full pans falling off the end, earn a warning. Three warnings, or an empty patience bar,
-  and you are fired. Every 20 seconds the belt shifts up a gear.
+- Empty frying pans roll onto the belt by themselves, and the belt carries them over a row of torches.
+- Click one of the three egg dispensers above the line (or press 1, 2, 3) to drop an egg. Time it so the egg lands in
+  a pan: up to three eggs per pan.
+- When a golden pan reaches the striped pick-up zone, hit the red PICK UP button on the right (or press Space).
+- Pans with eggs that fall off the end earn a warning. Three warnings, or an empty patience bar, and you are fired.
+  Every 25 seconds the belt shifts up a gear.
 - M toggles the sound.
 
 ## Sources
